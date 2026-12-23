@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>UI behaviour checks</title>
+  <!--
+    Automated checks for the page logic. It loads the REAL markup from ../index.html and the real
+    scripts, but swaps fetch() for a fake server, then clicks and types like a user would.
+    Open this page in a browser (http://localhost/weather-outfit-planner/tests/ui-checks.html)
+    and read the report. Everything should say PASS.
+  -->
+  <style>body{font:14px/1.5 Consolas,monospace;padding:1rem}.fail{color:#b42318;font-weight:bold}.pass{color:#157347}</style>
+</head>
+<body>
+  <h1 style="font:600 18px system-ui">UI behaviour checks</h1>
+  <pre id="report">running…</pre>
+  <div id="stage" hidden></div>
+
+  <script>
+  (async () => {
+    const realFetch = window.fetch.bind(window);
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const lines = [];
+    const check = (name, ok, detail = '') => lines.push(`${ok ? 'PASS' : 'FAIL'}  ${name}${ok ? '' : '   <- ' + detail}`);
+
+    // ---- 1. build the page from the real index.html (without its <script>/<link> tags)
+    const real = new DOMParser().parseFromString(await (await realFetch('../index.html')).text(), 'text/html');
+    real.querySelectorAll('script').forEach((s) => s.remove());
+    const stage = document.getElementById('stage');
+    stage.hidden = false;
+    stage.innerHTML = real.body.innerHTML;
+    const $ = (s) => stage.querySelector(s);
+
+    // ---- 2. a fake server
+    const calls = [];
+    let history = [
+      { id: 3, city: 'Cairo', region: null, country: 'Egypt', temperature_c: 20, condition_label: 'Clear sky', searched_at: Math.floor(Date.now() / 1000) - 60 },
+      { id: 2, city: 'Oslo', region: null, country: 'Norway', temperature_c: -2, condition_label: 'Snow', searched_at: Math.floor(Date.now() / 1000) - 3600 },
+      { id: 1, city: 'Lima', region: null, country: 'Peru', temperature_c: 19, condition_label: 'Fog', searched_at: Math.floor(Date.now() / 1000) - 86400 },
+    ];
+    const weather = (name, id = 4242) => ({
+      location: { name, region: 'Region', country: 'Country', latitude: 1, longitude: 1, timezone: 'UTC', ...(id ? { id } : {}) },
+      current: { temperature: 20, feels_like: 20, humidity: 50, wind_kmh: 10, precipitation_mm: 0, is_day: true, label: 'Clear sky', kind: 'clear' },
+      hourly: [0, 3, 6, 9, 12, 15, 18, 21].map((h) => ({ time: `2026-11-26T${String(h).padStart(2, '0')}:00`, temperature: 20 - h / 3, label: 'Clear sky', kind: 'clear', rain_chance: h * 2, is_day: h > 5 && h < 19 })),
+      daily: [0, 1, 2, 3, 4].map((i) => ({ date: `2026-11-${26 + i}`, label: 'Clear sky', kind: 'clear', temp_max: 24, temp_min: 14, rain_chance: 0, uv_max: 4 })),
+      history, history_error: false,
+    });
+    window.confirm = () => true;
+    window.fetch = (url, opts = {}) => new Promise((resolve, reject) => {
+      const u = new URL(url, location.href);
+      calls.push({ file: u.pathname.split('/').pop(), params: u.searchParams, method: opts.method || 'GET', headers: opts.headers || {} });
+      const reply = (status, body) => resolve(new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } }));
+      const city = u.searchParams.get('city');
+      if (city === 'NetFail') return reject(new TypeError('Failed to fetch'));
+      const timer = setTimeout(() => {
+        if (u.pathname.endsWith('history.php')) {
+          if ((opts.method || 'GET') === 'DELETE') history = u.searchParams.get('id') ? history.filter((h) => h.id !== Number(u.searchParams.get('id'))) : [];
+          return reply(200, { history });
+        }
+        if (u.pathname.endsWith('suggest.php')) {
+          const q = u.searchParams.get('q');
+          if (q === 'Spr') return reply(200, { suggestions: [
+            { id: 101, name: 'Springfield', region: 'Illinois', country: 'United States' },
+            { id: 102, name: 'Springfield', region: 'Missouri', country: 'United States' },
+            { id: 103, name: 'Spring', region: 'Texas', country: 'United States' }] });
+          if (q === 'Slo') return reply(200, { suggestions: [{ id: 105, name: 'Slough', region: '', country: 'UK' }] });
+          if (q === 'Sprin') return reply(200, { suggestions: [{ id: 104, name: 'Sprinkle', region: '', country: 'X' }] });
+          return reply(200, { suggestions: [] });
+        }
+        if (u.searchParams.get('lat')) return reply(200, weather('Your location', 0));
+        if (u.searchParams.get('place_id')) return reply(200, weather('Place ' + u.searchParams.get('place_id'), Number(u.searchParams.get('place_id'))));
+        if (city === 'Nowhere') return reply(404, { error: 'We couldn\'t find "Nowhere".' });
+        if (city === 'EvilCity') return reply(200, weather('<img src=x onerror="window.__xss=1">'));
+        const hid = u.searchParams.get('history_id');
+        return reply(200, weather(hid ? history.find((h) => h.id === Number(hid)).city : city));
+      }, city === 'Slow' || u.searchParams.get('q') === 'Slo' ? 300 : 10);
+      // the "Slo" suggestion request ignores abort on purpose, so the page's own "text changed" guard is tested alone
+      if (opts.signal && u.searchParams.get('q') !== 'Slo') opts.signal.addEventListener('abort', () => { clearTimeout(timer); reject(new DOMException('Aborted', 'AbortError')); });
+    });
+    localStorage.removeItem('unit');
+
+    // a fake GPS: the test decides what happens when the page asks for the position
+    let geoMode = 'ok';
+    Object.defineProperty(navigator, 'geolocation', { configurable: true, value: {
+      getCurrentPosition: (ok, bad) => setTimeout(() => (geoMode === 'denied'
+        ? bad({ code: 1 }) : ok({ coords: { latitude: 30.04444, longitude: 31.23571 } })), geoMode === 'slow' ? 300 : 5),
+    } });
+
+    // ---- 3. load the real scripts
+    for (const src of ['../assets/js/icons.js', '../assets/js/outfit.js', '../assets/js/app.js']) {
+      await new Promise((ok, bad) => { const s = document.createElement('script'); s.src = src; s.onload = ok; s.onerror = () => bad(new Error('cannot load ' + src)); document.body.append(s); });
+    }
+    await sleep(100);
+
+    const weatherCalls = () => calls.filter((c) => c.file === 'weather.php');
+    const submit = async (value) => { $('#city-input').value = value; $('#search-form').requestSubmit(); await sleep(120); };
+
+    // ---- 4. the checks
+    check('history is loaded on start (3 items)', stage.querySelectorAll('.history-item').length === 3, `got ${stage.querySelectorAll('.history-item').length}`);
+    check('"Clear" button is visible when history exists', $('#history-clear').hidden === false);
+
+    for (const bad of ['', ' ', 'a', 'Cairo<script>', '12345', 'x'.repeat(101)]) {
+      const before = weatherCalls().length;
+      await submit(bad);
+      check(`rejects invalid input ${JSON.stringify(bad.slice(0, 15))} without calling the server`,
+        $('#city-input').classList.contains('is-invalid') && $('#city-feedback').textContent.length > 0 && weatherCalls().length === before,
+        `invalid=${$('#city-input').classList.contains('is-invalid')} calls+${weatherCalls().length - before}`);
+    }
+    $('#city-input').dispatchEvent(new Event('input'));
+    check('red error state clears as soon as the user types again', !$('#city-input').classList.contains('is-invalid'));
+
+    await submit('Köln');
+    check('valid search sends ?city=Köln to the PHP proxy', weatherCalls().at(-1)?.params.get('city') === 'Köln');
+    check('result card shows the city and temperature', /Köln/.test($('#results').textContent) && /20/.test($('#results').textContent));
+    check('outfit plan with Wear / Bring / Do groups is shown', ['Wear', 'Bring', 'Do'].every((t) => new RegExp(t, 'i').test($('#outfit-title')?.parentElement.textContent || '')));
+    check('5 forecast cards are rendered', stage.querySelectorAll('#forecast .col').length === 5 && $('#forecast-section').hidden === false);
+    check('page remembers the exact place in the URL (?place=ID)', location.search === '?place=4242', location.search);
+    check('"Next 24 hours" strip shows 8 cards, first one is "Now"',
+      stage.querySelectorAll('#hourly-title ~ div li').length === 8 && /^Now/.test(stage.querySelector('#hourly-title ~ div li').textContent.trim()),
+      String(stage.querySelectorAll('#hourly-title ~ div li').length));
+    check('hourly strip is a focusable, labelled scroll region', !!$('#hourly-title ~ div[tabindex="0"][role="region"][aria-label]'));
+    check('screen-reader live region announces the result', /K.ln/.test($('#live-region').textContent));
+
+    stage.querySelector('[data-city]').click();
+    await sleep(120);
+    check('quick-pick chip searches that city', weatherCalls().at(-1)?.params.get('city') === 'Cairo');
+
+    stage.querySelector('.history-open[data-id="2"]').click();
+    await sleep(120);
+    check('clicking a history item repeats it by history_id (not by name)', weatherCalls().at(-1)?.params.get('history_id') === '2' && /Oslo/.test($('#results').textContent));
+
+    stage.querySelector('.history-remove[data-id="1"]').click();
+    await sleep(120);
+    const del = calls.filter((c) => c.method === 'DELETE').at(-1);
+    check('removing an item sends DELETE ?id=1 with the X-Requested-With header', del && del.params.get('id') === '1' && del.headers['X-Requested-With'] === 'fetch');
+    check('removed item disappears from the list', !stage.querySelector('.history-open[data-id="1"]'));
+
+    // units
+    $('#unit-f').checked = true; $('#unit-f').dispatchEvent(new Event('change'));
+    check('switching to °F converts the temperature without a new request (20°C -> 68°)',
+      /68/.test($('#results').textContent) && /°F/.test($('#results').textContent) && localStorage.getItem('unit') === 'f');
+    const requests = calls.length;
+    $('#unit-c').checked = true; $('#unit-c').dispatchEvent(new Event('change'));
+    check('unit switch makes no network request', calls.length === requests);
+    $('#unit-f').checked = true; $('#unit-f').dispatchEvent(new Event('change'));
+    check('hourly temperatures follow the unit too (0:00 = 20°C -> 68°)', /68°/.test(stage.querySelector('#hourly-title ~ div li').textContent));
+    $('#unit-c').checked = true; $('#unit-c').dispatchEvent(new Event('change'));
+
+    // ---- type-ahead suggestions
+    const input = $('#city-input'), list = $('#suggest-list');
+    const type = async (v, wait = 450) => { input.value = v; input.dispatchEvent(new Event('input')); await sleep(wait); };
+    const key = (k) => input.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true }));
+    const suggestCalls = () => calls.filter((c) => c.file === 'suggest.php');
+
+    const s0 = suggestCalls().length;
+    await type('S', 400);
+    check('1 letter asks for no suggestions', suggestCalls().length === s0 && list.hidden);
+    await type('Spr');
+    check('typing 3 letters shows 3 suggestions with region and country',
+      !list.hidden && list.querySelectorAll('[role="option"]').length === 3 && /Illinois/.test(list.textContent) && input.getAttribute('aria-expanded') === 'true');
+    check('suggestions are debounced (a single request, not one per key)', suggestCalls().length === s0 + 1, String(suggestCalls().length - s0));
+    key('ArrowDown'); key('ArrowDown');
+    check('arrow keys move the highlight (2nd option) and set aria-activedescendant',
+      list.querySelector('[aria-selected="true"]')?.id === 'suggest-opt-1' && input.getAttribute('aria-activedescendant') === 'suggest-opt-1');
+    key('ArrowUp'); key('ArrowUp');
+    check('highlight wraps around to the last option', list.querySelector('[aria-selected="true"]')?.id === 'suggest-opt-2');
+    key('Escape');
+    check('Escape closes the list', list.hidden && input.getAttribute('aria-expanded') === 'false');
+
+    await type('Spr');
+    key('ArrowDown'); key('ArrowDown');
+    key('Enter');
+    await sleep(120);
+    check('Enter on a highlighted suggestion searches by place_id=102 (not by text)',
+      weatherCalls().at(-1)?.params.get('place_id') === '102' && !weatherCalls().at(-1)?.params.get('city'));
+    check('the chosen place is shown and the URL points to it', /Place 102/.test($('#results').textContent) && location.search === '?place=102', location.search);
+    check('list is closed after choosing', list.hidden);
+
+    await type('Spr');
+    list.querySelectorAll('[role="option"]')[2].dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    await sleep(120);
+    check('clicking a suggestion searches by its place_id', weatherCalls().at(-1)?.params.get('place_id') === '103');
+
+    // stale answer: "Spr" is requested, then the visitor types "Sprin" before it returns
+    input.value = 'Slo'; input.dispatchEvent(new Event('input'));
+    await sleep(270);                                          // request for "Slo" is now in flight (the fake server answers it after 300 ms)
+    input.value = 'Sprin'; input.dispatchEvent(new Event('input'));
+    await sleep(450);
+    check('only the answer for the latest text is shown', list.querySelectorAll('[role="option"]').length === 1 && /Sprinkle/.test(list.textContent), list.textContent);
+    input.dispatchEvent(new Event('blur'));
+    check('leaving the box closes the list', list.hidden);
+    await type('Spr'); await submit('Cairo');
+    check('submitting the form closes the list', list.hidden);
+
+    // ---- use my location
+    check('"Use my location" button is visible when geolocation exists', $('#locate-btn').hidden === false);
+    $('#locate-btn').click();
+    await sleep(150);
+    const geo = weatherCalls().at(-1)?.params;
+    check('location success sends lat/lon rounded to 2 decimals', geo?.get('lat') === '30.04' && geo?.get('lon') === '31.24', `${geo?.get('lat')},${geo?.get('lon')}`);
+    check('no ?place= link for "my location"', location.search === '', location.search);
+    check('search box is emptied after "my location" (no "Your location" text to re-search)', $('#city-input').value === '', $('#city-input').value);
+
+    // a slow GPS answer must not overwrite a search the visitor started meanwhile
+    geoMode = 'slow';
+    $('#locate-btn').click();
+    await sleep(30);
+    await submit('Madrid');
+    await sleep(400);
+    check('slow GPS answer is ignored after a newer search', /Madrid/.test($('#results').textContent) && !weatherCalls().slice(-2).some((c, i, a) => i === a.length - 1 && c.params.get('lat')), weatherCalls().at(-1)?.params.toString());
+    geoMode = 'denied';
+    const before = weatherCalls().length;
+    $('#locate-btn').click();
+    await sleep(150);
+    check('denied permission shows a friendly message and makes no request', /permission was denied/.test($('#status').textContent) && weatherCalls().length === before, $('#status').textContent);
+
+    // security
+    await submit('EvilCity');
+    check('server text is escaped (no injected <img>, no script ran)', !$('#results').querySelector('img') && window.__xss === undefined && /onerror/.test($('#results').textContent));
+
+    // errors
+    await submit('Cairo');
+    const resultBeforeError = $('#results').innerHTML;
+    await submit('Nowhere');
+    check('server error message is shown in an alert', /couldn't find/.test($('#status').textContent) && !!$('#status .alert-danger'));
+    check('previous result stays on screen, unchanged, after an error', resultBeforeError.length > 500 && $('#results').innerHTML === resultBeforeError);
+    await submit('NetFail');
+    check('network failure gives a helpful message', /Could not reach the server/.test($('#status').textContent), $('#status').textContent);
+    check('search button is usable again after a failure', $('#search-btn').disabled === false);
+
+    // race: a slow answer must never overwrite a newer one
+    $('#city-input').value = 'Slow'; $('#search-form').requestSubmit();
+    await sleep(20);
+    $('#city-input').value = 'Fast'; $('#search-form').requestSubmit();
+    await sleep(500);
+    check('an older, slower search never overwrites the newest one', /Fast/.test($('#results').textContent) && !/Slow/.test($('#results').textContent));
+    check('busy state is cleared when done', !$('#results').classList.contains('is-busy') && $('#results').getAttribute('aria-busy') === 'false');
+
+    // clear all
+    $('#history-clear').click();
+    await sleep(120);
+    check('"Clear" empties the history and hides itself', stage.querySelectorAll('.history-item').length === 0 && $('#history-clear').hidden === true);
+    check('empty history shows a friendly message', /will appear here/.test($('#history-list').textContent));
+
+    const failed = lines.filter((l) => l.startsWith('FAIL')).length;
+    lines.push('', failed ? `${failed} CHECK(S) FAILED` : `ALL ${lines.length - 1} CHECKS PASSED`);
+    const report = document.getElementById('report');
+    report.innerHTML = lines.map((l) => `<span class="${l.startsWith('FAIL') ? 'fail' : 'pass'}">${l.replace(/&/g, '&amp;').replace(/</g, '&lt;')}</span>`).join('\n');
+    document.title = failed ? 'FAILED' : 'PASSED';
+  })().catch((e) => { document.getElementById('report').textContent = 'TEST ERROR: ' + e.message; document.title = 'ERROR'; });
+  </script>
+</body>
+</html>

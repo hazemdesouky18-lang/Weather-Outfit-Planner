@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Render preview (mock data)</title>
+  <!--
+    Visual test page: it loads the real front-end (CSS + JS) but replaces fetch() with fake data,
+    so every kind of weather can be checked without waiting for it to happen outside.
+
+    Open:  http://localhost/weather-outfit-planner/tests/render-preview.html?kind=rain&temp=8&wind=35&uv=1&day=1&unit=f
+      kind  clear | partly | cloudy | fog | drizzle | rain | snow | storm
+      temp  feels-like / air temperature in °C      wind  km/h      uv  UV index
+      day   1 = daytime, 0 = night                   rain  rain chance %      unit  c | f
+  -->
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css"
+        integrity="sha384-QWTKZyjpPEjISv5WaRU9OFeRpok6YctnYmDr5pNlyT2bRjXh0JMhjY6hW+ALEwIH" crossorigin="anonymous">
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>tailwind.config = { prefix: 'tw-', corePlugins: { preflight: false } };</script>
+  <link rel="stylesheet" href="../assets/css/style.css">
+</head>
+<body>
+  <header class="app-header"><div class="container py-3 fw-semibold fs-5">Weather Outfit Planner <span class="badge text-bg-warning ms-2">mock data</span></div></header>
+  <main class="container py-4">
+    <form id="search-form" novalidate>
+      <input id="city-input" class="form-control mb-2" aria-label="City"><button id="search-btn" class="btn btn-primary" type="submit">Search</button>
+      <div id="city-feedback" class="invalid-feedback"></div>
+    </form>
+    <div id="status" class="my-3"></div><p id="live-region" class="visually-hidden"></p>
+    <div class="row g-4">
+      <section id="results" class="col-lg-8"></section>
+      <aside class="col-lg-4"><div class="panel p-3"><div class="d-flex justify-content-between mb-2"><h2 class="h6 mb-0">Recent searches</h2>
+        <button id="history-clear" class="btn btn-sm btn-outline-secondary" hidden>Clear</button></div><ul id="history-list" class="list-group list-group-flush"></ul></div></aside>
+    </div>
+    <section id="forecast-section" class="mt-4" hidden><h2 class="h5 mb-3">Next 5 days</h2><div id="forecast" class="row row-cols-2 row-cols-md-3 row-cols-lg-5 g-3"></div></section>
+    <div class="d-none"><input type="radio" name="unit" value="c"><input type="radio" name="unit" value="f"></div>
+  </main>
+
+  <script>
+    const q = new URLSearchParams(location.search);
+    const kind = q.get('kind') || 'rain', temp = Number(q.get('temp') ?? 8), wind = Number(q.get('wind') ?? 20);
+    const uv = Number(q.get('uv') ?? 2), isDay = q.get('day') !== '0', rain = Number(q.get('rain') ?? 80);
+    localStorage.setItem('unit', q.get('unit') === 'f' ? 'f' : 'c');
+    const LABELS = { clear: 'Clear sky', partly: 'Partly cloudy', cloudy: 'Overcast', fog: 'Fog', drizzle: 'Drizzle', rain: 'Rain', snow: 'Snow', storm: 'Thunderstorm' };
+    const kinds = Object.keys(LABELS);
+    const now = Math.floor(Date.now() / 1000);
+
+    window.fetch = async (url) => {
+      const u = String(url);
+      const ok = (body) => new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      const history = [
+        { id: 3, city: 'Cairo', region: null, country: 'Egypt', temperature_c: 21, condition_label: 'Partly cloudy', searched_at: now - 120 },
+        { id: 2, city: 'Reykjavík', region: null, country: 'Iceland', temperature_c: -3.5, condition_label: 'Light snow', searched_at: now - 7200 },
+        { id: 1, city: 'São Paulo', region: null, country: 'Brazil', temperature_c: 27, condition_label: 'Rain showers', searched_at: now - 90000 },
+      ];
+      if (u.includes('history.php')) return ok({ history });
+      const day = (i) => ({ date: `2026-11-${26 + i}`, kind: kinds[(kinds.indexOf(kind) + i) % kinds.length], label: LABELS[kinds[(kinds.indexOf(kind) + i) % kinds.length]],
+        temp_max: temp + 3 - i, temp_min: temp - 5, rain_chance: i === 0 ? rain : 10 * i, uv_max: i === 0 ? uv : 3 });
+      return ok({
+        location: { name: q.get('name') || 'Test City', region: 'Test Region', country: 'Testland', latitude: 1, longitude: 1, timezone: 'UTC' },
+        current: { temperature: temp, feels_like: temp, humidity: 64, wind_kmh: wind, precipitation_mm: ['rain', 'drizzle', 'storm'].includes(kind) ? 1.2 : 0,
+                   is_day: isDay, label: LABELS[kind], kind },
+        daily: [0, 1, 2, 3, 4].map(day), history, history_error: false,
+      });
+    };
+  </script>
+  <script src="../assets/js/icons.js"></script>
+  <script src="../assets/js/outfit.js"></script>
+  <script src="../assets/js/app.js"></script>
+  <script>
+    // the real app loads from ?city=...; this page just triggers one search
+    document.getElementById('city-input').value = 'Test City';
+    document.getElementById('search-btn').click();
+  </script>
+</body>
+</html>
